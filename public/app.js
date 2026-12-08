@@ -285,10 +285,11 @@ function Chat({ s }) {
 const LogBox = ({ s }) => html`<div class="log">${s.log.slice(-4).map((l, i) => html`<div key=${i}>${l.text}</div>`)}</div>`;
 
 function PlayAgain({ s }) {
-  return html`<div style="text-align:center;margin:14px 0">
-    ${s.you === s.hostId
-      ? html`<button class="btn g big" onClick=${() => socket.emit("game:again")}>🔁 Зіграти ще раз</button>`
-      : html`<div class="glass" style="padding:12px;font-size:14px">Чекаємо, поки господар запустить нову гру…</div>`}
+  const host = s.you === s.hostId;
+  return html`<div style="margin:14px 0">
+    ${host
+      ? html`<div style="display:grid;gap:10px"><button class="btn g big" style="margin-top:0" onClick=${() => socket.emit("game:restart")}>🔁 Грати ще раз</button><button class="btn p big" style="margin-top:0" onClick=${() => socket.emit("game:menu")}>🏠 Обрати іншу гру</button></div>`
+      : html`<div class="glass" style="padding:12px;font-size:14px;text-align:center">Чекаємо, поки господар обере, що грати далі…</div>`}
   </div>`;
 }
 
@@ -782,7 +783,7 @@ function Table({ s }) {
     ${rules && html`<${RulesModal} game=${s.game} onClose=${closeRules} cta="Зрозуміло, грати!" />`}
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
       <div class="pill" style="background:linear-gradient(135deg,var(--g1),var(--g2));border:0">${c.icon} ${c.name}</div>
-      <div style="display:flex;align-items:center;gap:8px"><${Timer} s=${s} /><button class="btn a sm" onClick=${() => setRules(true)}>📖</button><button class="btn sm" onClick=${() => { if (confirm("Вийти з гри? Повернутись можна за тим самим посиланням.")) leaveRoom(s.code); }}>✕</button></div>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end"><${Timer} s=${s} /><button class="btn a sm" onClick=${() => setRules(true)}>📖</button>${s.you === s.hostId && html`<button class="btn p sm" onClick=${() => { if (confirm("Закінчити гру й повернутись у меню вибору гри? Усі потраплять у лобі цієї ж кімнати.")) socket.emit("game:menu"); }}>🏠 Меню</button>`}<button class="btn sm" onClick=${() => { if (confirm("Вийти з гри? Повернутись можна за тим самим посиланням.")) leaveRoom(s.code); }}>✕</button></div>
     </div>
     <div class="phase">${PH[s.phase] || ""}</div>
     <${Progress} s=${s} />

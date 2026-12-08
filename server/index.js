@@ -61,6 +61,28 @@ function dropIfEmpty(room) {
   return true;
 }
 
+// Повернення кімнати в лобі (вибір гри). Спостерігачі стають гравцями, тих, хто вийшов, прибираємо.
+function toLobby(room) {
+  clearTimeout(room.timer);
+  room.timer = null; room.phase = null; room.phaseEndsAt = 0;
+  room.status = "lobby"; room.g = null; room.log = [];
+  room.players.push(...room.watchers);
+  room.watchers = [];
+  room.players = room.players.filter((p) => p.connected);
+  ensureHost(room);
+}
+function startGame(room, err) {
+  const c = CATALOG[room.game];
+  if (room.players.length < c.min) return err(`Для гри «${c.name}» потрібно щонайменше ${c.min} гравців`), false;
+  if (room.players.length > c.max) return err(`Для гри «${c.name}» максимум ${c.max} гравців`), false;
+  room.status = "playing";
+  room.log = [];
+  games[room.game].start(room);
+  emitState(room);
+  room.players.forEach((x) => x.connected && games[room.game].sync?.(room, x));
+  return true;
+}
+
 io.on("connection", (socket) => {
   let cur = null; // { room, p }
   const err = (msg) => socket.emit("problem", { msg });
@@ -139,14 +161,7 @@ io.on("connection", (socket) => {
     if (!cur) return;
     const { room, p } = cur;
     if (p.id !== room.hostId || room.status !== "lobby") return;
-    const c = CATALOG[room.game];
-    if (room.players.length < c.min) return err(`Для гри «${c.name}» потрібно щонайменше ${c.min} гравців`);
-    if (room.players.length > c.max) return err(`Для гри «${c.name}» максимум ${c.max} гравців`);
-    room.status = "playing";
-    room.log = [];
-    games[room.game].start(room);
-    emitState(room);
-    room.players.forEach((x) => x.connected && games[room.game].sync?.(room, x));
+    startGame(room, err);
   });
 
   socket.on("action", (m = {}) => {
@@ -180,17 +195,22 @@ io.on("connection", (socket) => {
     io.to(cur.room.code).emit("reaction", { id: cur.p.id, emoji, k: rid() });
   });
 
-  socket.on("game:again", () => {
+  // Господар у будь-який момент може повернути всіх у меню й обрати іншу гру
+  socket.on("game:menu", () => {
+    if (!cur) return;
+    const { room, p } = cur;
+    if (p.id !== room.hostId || room.status === "lobby") return;
+    toLobby(room);
+    emitState(room);
+  });
+  socket.on("game:again", () => socket.emit("problem", { msg: "Оновіть сторінку, щоб отримати нову версію" }));
+  // Та сама гра ще раз, без повернення в меню
+  socket.on("game:restart", () => {
     if (!cur) return;
     const { room, p } = cur;
     if (p.id !== room.hostId || room.status !== "finished") return;
-    room.status = "lobby";
-    room.g = null;
-    room.log = [];
-    room.players.push(...room.watchers);   // спостерігачі стають гравцями нової гри
-    room.watchers = [];
-    startTimer(room, null, 0, null);
-    emitState(room);
+    toLobby(room);
+    if (!startGame(room, err)) emitState(room);
   });
 
   // Вихід: місце лишається за вами, повернутись можна за тим самим посиланням
