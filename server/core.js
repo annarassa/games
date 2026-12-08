@@ -17,9 +17,9 @@ export const OPTIONS = {
   spySec: [300, 480, 600], crocSec: [60, 80, 120], crocRounds: [1, 2, 3], quizSec: [10, 15, 20], quizCount: [5, 10, 15], bjRounds: [3, 5, 8], bjSec: [20, 30, 45], unoSec: [20, 30, 45], durSec: [30, 45, 60], whoSec: [45, 60, 90],
 };
 
-export function createRoom() {
+export function createRoom(code) {
   const room = {
-    code: newCode(), hostId: null, status: "lobby", game: "mafia", players: [], chat: [], log: [],
+    code: code || newCode(), hostId: null, watchers: [], status: "lobby", game: "mafia", players: [], chat: [], log: [],
     settings: { ...DEFAULTS }, g: null, phase: null, phaseEndsAt: 0, timer: null, emptyAt: 0,
   };
   rooms.set(room.code, room);
@@ -60,22 +60,26 @@ export function startTimer(room, phase, sec, fn) {
     : null;
 }
 
+export const people = (room) => [...room.players, ...room.watchers];
+
 // Кожен гравець отримує ТІЛЬКИ те, що йому дозволено бачити
 export function view(room, pid) {
   const G = ctx.games[room.game];
+  const watching = room.watchers.some((w) => w.id === pid);
+  const pub = (p) => ({ id: p.id, name: p.name, avatar: p.avatar, connected: p.connected, voice: p.voice });
   return {
-    code: room.code, you: pid, hostId: room.hostId, status: room.status, game: room.game,
+    code: room.code, you: pid, hostId: room.hostId, status: room.status, game: room.game, watching,
     settings: room.settings, options: OPTIONS, catalog: ctx.catalog,
     phase: room.phase, phaseEndsAt: room.phaseEndsAt, now: Date.now(),
-    players: room.players.map((p) => ({ id: p.id, name: p.name, avatar: p.avatar, connected: p.connected, voice: p.voice })),
+    players: room.players.map(pub), watchers: room.watchers.map(pub),
     log: room.log.slice(-30),
     chat: room.chat.filter((m) => !m.to || m.to.includes(pid)).slice(-60),
-    g: room.status === "lobby" || !room.g ? null : G.view(room, pid),
+    g: room.status === "lobby" || !room.g || watching ? null : G.view(room, pid),
   };
 }
 
 export function emitState(room) {
-  for (const p of room.players) {
+  for (const p of people(room)) {
     if (p.connected && p.socketId) ctx.io.to(p.socketId).emit("state", view(room, p.id));
   }
 }

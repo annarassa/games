@@ -3,7 +3,7 @@ import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import { Server } from "socket.io";
-import { ctx, rooms, createRoom, addPlayer, emitState, addChat, startTimer, OPTIONS } from "./core.js";
+import { ctx, rooms, createRoom, addPlayer, emitState, addChat, startTimer, people, OPTIONS } from "./core.js";
 import { games, CATALOG } from "./games.js";
 
 ctx.games = games;
@@ -17,14 +17,29 @@ ctx.io = io;
 
 app.use(express.static(path.join(__dirname, "../public")));
 app.get("/healthz", (_, res) => res.send("ok"));
-app.get("/api/ice", (_, res) => {
-  const ice = [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }];
-  if (process.env.TURN_URL) ice.push({ urls: process.env.TURN_URL.split(","), username: process.env.TURN_USER, credential: process.env.TURN_PASS });
-  res.json(ice);
+
+// ICE-сервери для голосу/відео. TURN потрібен, щоб звук і відео доходили між різними мережами.
+const STUN = [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }];
+const PUBLIC_TURN = ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443", "turn:openrelay.metered.ca:443?transport=tcp"]
+  .map((urls) => ({ urls, username: "openrelayproject", credential: "openrelayproject" }));
+let meteredCache = null, meteredAt = 0;
+app.get("/api/ice", async (_, res) => {
+  try {
+    if (process.env.METERED_APP && process.env.METERED_KEY) {
+      if (!meteredCache || Date.now() - meteredAt > 3600_000) {
+        const r = await fetch(`https://${process.env.METERED_APP}.metered.live/api/v1/turn/credentials?apiKey=${process.env.METERED_KEY}`);
+        if (r.ok) { meteredCache = await r.json(); meteredAt = Date.now(); }
+      }
+      if (meteredCache) return res.json([...STUN, ...meteredCache]);
+    }
+  } catch (e) { console.error("metered", e.message); }
+  if (process.env.TURN_URL) return res.json([...STUN, { urls: process.env.TURN_URL.split(","), username: process.env.TURN_USER, credential: process.env.TURN_PASS }]);
+  res.json([...STUN, ...PUBLIC_TURN]);
 });
 
 const REACTIONS = ["😂", "👍", "😱", "🤔", "😡", "🔥", "👏", "🙈"];
 const rid = () => Math.random().toString(36).slice(2, 9);
+const find = (room, f) => people(room).find(f);
 
 function ensureHost(room) {
   const h = room.players.find((p) => p.id === room.hostId);
@@ -33,10 +48,23 @@ function ensureHost(room) {
     if (n) room.hostId = n.id;
   }
 }
+function addWatcher(room, name, avatar) {
+  const p = addPlayer(room, name, avatar);
+  room.players = room.players.filter((x) => x !== p);
+  room.watchers.push(p);
+  return p;
+}
+function dropIfEmpty(room) {
+  if (people(room).length) return false;
+  clearTimeout(room.timer);
+  rooms.delete(room.code);
+  return true;
+}
 
 io.on("connection", (socket) => {
   let cur = null; // { room, p }
   const err = (msg) => socket.emit("problem", { msg });
+  const isWatcher = () => cur && cur.room.watchers.includes(cur.p);
 
   function bind(room, p) {
     p.socketId = socket.id;
@@ -48,7 +76,7 @@ io.on("connection", (socket) => {
     socket.emit("session", { token: p.token, code: room.code });
     ensureHost(room);
     emitState(room);
-    games[room.game]?.sync?.(room, p);
+    if (room.players.includes(p)) games[room.game]?.sync?.(room, p);
   }
 
   socket.on("room:create", ({ name, avatar } = {}) => {
@@ -58,17 +86,35 @@ io.on("connection", (socket) => {
     bind(room, p);
   });
 
-  socket.on("room:join", ({ code, name, avatar } = {}) => {
-    const room = rooms.get(String(code || "").trim().toUpperCase());
-    if (!room) return err("Кімнату не знайдено. Перевірте код.");
-    if (room.status !== "lobby") return err("Гра в цій кімнаті вже йде. Дочекайтесь її кінця.");
-    if (room.players.length >= CATALOG[room.game].max && room.players.length >= 12) return err("Кімната заповнена");
-    bind(room, addPlayer(room, name, avatar));
+  // Приєднання. Працює ЗАВЖДИ: у лобі, посеред гри (як спостерігач) і навіть якщо кімнату було скинуто.
+  socket.on("room:join", ({ code, name, avatar, token, link } = {}) => {
+    code = String(code || "").trim().toUpperCase();
+    let room = rooms.get(code), revived = false;
+    if (!room) {
+      if (link && /^[A-Z2-9]{5}$/.test(code)) { room = createRoom(code); revived = true; }
+      else return err("Кімнату не знайдено. Перевірте код.");
+    }
+    // 1) повернення на своє місце: за збереженим ключем, або за ім'ям (якщо те місце зараз вільне)
+    let p = token ? find(room, (x) => x.token === token) : null;
+    const nm = String(name || "").trim().toLowerCase();
+    if (!p && nm) p = find(room, (x) => !x.connected && x.name.toLowerCase() === nm);
+    if (p) return bind(room, p);
+    // 2) новий гравець у лобі
+    if (room.status === "lobby") {
+      if (room.players.length >= 12) return err("Кімната заповнена (максимум 12)");
+      const np = addPlayer(room, name, avatar);
+      if (!room.players.some((x) => x.id === room.hostId)) room.hostId = np.id;
+      if (revived) socket.emit("notice", { msg: "Кімнату відновлено — ви тепер господар" });
+      return bind(room, np);
+    }
+    // 3) гра вже йде: заходить як спостерігач і долучається до наступної гри
+    socket.emit("notice", { msg: "Гра вже йде. Ви спостерігаєте й приєднаєтесь до наступної гри" });
+    bind(room, addWatcher(room, name, avatar));
   });
 
   socket.on("session:resume", ({ token, code } = {}) => {
     const room = rooms.get(String(code || "").toUpperCase());
-    const p = room?.players.find((x) => x.token === token);
+    const p = room && find(room, (x) => x.token === token);
     if (!p) return socket.emit("session:invalid");
     bind(room, p);
   });
@@ -104,7 +150,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("action", (m = {}) => {
-    if (!cur || cur.room.status !== "playing") return;
+    if (!cur || cur.room.status !== "playing" || isWatcher()) return;
     try { games[cur.room.game].action(cur.room, cur.p, m); } catch (e) { console.error(e); }
     emitState(cur.room);
   });
@@ -120,7 +166,7 @@ io.on("connection", (socket) => {
     p.chatTimes.push(now);
     const G = games[room.game];
     let to = null;
-    if (room.status !== "lobby" && room.g) {
+    if (!isWatcher() && room.status !== "lobby" && room.g) {
       if (G.onChat?.(room, p, text)) { emitState(room); return; }
       to = G.chatTarget ? G.chatTarget(room, p) : null;
       if (to === false) return err("Зараз чат недоступний (ніч)");
@@ -141,19 +187,23 @@ io.on("connection", (socket) => {
     room.status = "lobby";
     room.g = null;
     room.log = [];
+    room.players.push(...room.watchers);   // спостерігачі стають гравцями нової гри
+    room.watchers = [];
     startTimer(room, null, 0, null);
     emitState(room);
   });
 
+  // Вихід: місце лишається за вами, повернутись можна за тим самим посиланням
   socket.on("room:leave", () => {
     if (!cur) return;
     const { room, p } = cur;
     socket.leave(room.code);
     cur = null;
     p.connected = false; p.voice = false;
-    if (room.status === "lobby") room.players = room.players.filter((x) => x !== p);
-    else games[room.game].onLeave?.(room, p);
-    if (!room.players.length) { clearTimeout(room.timer); rooms.delete(room.code); return; }
+    if (room.watchers.includes(p)) room.watchers = room.watchers.filter((x) => x !== p);
+    else if (room.status === "lobby") room.players = room.players.filter((x) => x !== p);
+    else { try { games[room.game].onLeave?.(room, p); } catch (e) { console.error(e); } }
+    if (dropIfEmpty(room)) return;
     ensureHost(room);
     emitState(room);
   });
@@ -162,7 +212,7 @@ io.on("connection", (socket) => {
     if (!cur) return;
     const { room, p } = cur;
     p.voice = true;
-    socket.emit("voice:peers", room.players.filter((x) => x !== p && x.voice && x.connected).map((x) => x.id));
+    socket.emit("voice:peers", people(room).filter((x) => x !== p && x.voice && x.connected).map((x) => x.id));
     emitState(room);
   });
   socket.on("voice:leave", () => {
@@ -172,7 +222,7 @@ io.on("connection", (socket) => {
   });
   socket.on("rtc:signal", ({ to, data } = {}) => {
     if (!cur) return;
-    const t = cur.room.players.find((x) => x.id === to);
+    const t = find(cur.room, (x) => x.id === to);
     if (t?.connected) io.to(t.socketId).emit("rtc:signal", { from: cur.p.id, data });
   });
 
@@ -182,12 +232,13 @@ io.on("connection", (socket) => {
     if (p.socketId !== socket.id) return;
     p.connected = false;
     p.voice = false;
-    if (room.status === "playing") { try { games[room.game].onLeave?.(room, p); } catch (e) { console.error(e); } }
+    if (room.status === "playing" && room.players.includes(p)) { try { games[room.game].onLeave?.(room, p); } catch (e) { console.error(e); } }
     clearTimeout(p.dcTimer);
     p.dcTimer = setTimeout(() => {
       if (p.connected) return;
-      if (room.status === "lobby") room.players = room.players.filter((x) => x !== p);
-      if (!room.players.length) { clearTimeout(room.timer); rooms.delete(room.code); return; }
+      if (room.watchers.includes(p)) room.watchers = room.watchers.filter((x) => x !== p);
+      else if (room.status === "lobby") room.players = room.players.filter((x) => x !== p);
+      if (dropIfEmpty(room)) return;
       if (room.hostId === p.id || !room.players.some((x) => x.id === room.hostId)) ensureHost(room);
       emitState(room);
     }, 30000);
@@ -198,9 +249,9 @@ io.on("connection", (socket) => {
 setInterval(() => {
   const now = Date.now();
   for (const [code, room] of rooms) {
-    if (room.players.some((p) => p.connected)) { room.emptyAt = 0; continue; }
+    if (people(room).some((p) => p.connected)) { room.emptyAt = 0; continue; }
     if (!room.emptyAt) room.emptyAt = now;
-    else if (now - room.emptyAt > 20 * 60 * 1000) { clearTimeout(room.timer); rooms.delete(code); }
+    else if (now - room.emptyAt > 12 * 3600 * 1000) { clearTimeout(room.timer); rooms.delete(code); }
   }
 }, 60000);
 

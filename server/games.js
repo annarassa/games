@@ -1,4 +1,4 @@
-import { ctx, log, startTimer } from "./core.js";
+import { ctx, log, startTimer, emitState } from "./core.js";
 import { WHO } from "./characters.js";
 
 export const CATALOG = {
@@ -203,7 +203,7 @@ function crocTurnStart(room) {
   g.drawer = g.order[g.turn % g.order.length];
   g.word = pick(WORDS);
   g.strokes = [];
-  g.guessed = {};
+  g.guessed = {}; g.gain = {};
   ctx.io.to(room.code).emit("croc:clear");
   log(room, `🎨 Малює ${pname(room, g.drawer)}`);
   startTimer(room, "drawing", room.settings.crocSec, () => crocTurnEnd(room, "⏰ Час вийшов"));
@@ -223,7 +223,7 @@ const croc = {
   start(room) {
     const order = shuffle(room.players.map((p) => p.id));
     const scores = {}; order.forEach((id) => (scores[id] = 0));
-    room.g = { order, turn: 0, total: order.length * room.settings.crocRounds, drawer: null, word: "", strokes: [], guessed: {}, scores, winner: null, reason: "" };
+    room.g = { order, turn: 0, total: order.length * room.settings.crocRounds, drawer: null, word: "", strokes: [], guessed: {}, gain: {}, scores, winner: null, reason: "" };
     crocTurnStart(room);
   },
   action(room, p, m) {
@@ -252,6 +252,8 @@ const croc = {
     g.guessed[p.id] = true;
     g.scores[p.id] += pts;
     g.scores[g.drawer] += 2;
+    g.gain[p.id] = pts;
+    g.gain[g.drawer] = (g.gain[g.drawer] || 0) + 2;
     log(room, `✅ ${p.name} вгадав(ла) слово! (+${pts})`);
     if (room.players.every((x) => x.id === g.drawer || g.guessed[x.id])) crocTurnEnd(room, "🎉 Усі вгадали");
     return true;
@@ -262,8 +264,12 @@ const croc = {
     return null;
   },
   onLeave(room, p) {
-    const g = room.g;
-    if (room.status === "playing" && room.phase === "drawing" && p.id === g.drawer) crocTurnEnd(room, "Художник вийшов");
+    const g = room.g, turn = g.turn;
+    if (room.status === "playing" && room.phase === "drawing" && p.id === g.drawer) {
+      setTimeout(() => {   // даємо 15 секунд, щоб повернутись (оновлення сторінки, збій інтернету)
+        if (room.g === g && g.turn === turn && room.phase === "drawing" && !p.connected) { crocTurnEnd(room, "Художник вийшов"); emitState(room); }
+      }, 15000);
+    }
   },
   sync(room, p) {
     if (room.status === "playing") ctx.io.to(p.socketId).emit("croc:strokes", room.g.strokes);
@@ -273,7 +279,7 @@ const croc = {
     const show = pid === g.drawer || room.phase === "between" || fin;
     return {
       drawer: g.drawer, word: show ? g.word : null, hint: g.word.replace(/[^\s-]/g, "_"), guessed: g.guessed,
-      scores: g.scores, turn: Math.min(g.turn + 1, g.total), total: g.total, winner: g.winner, reason: g.reason, voice: true,
+      scores: g.scores, gain: g.gain, turn: Math.min(g.turn + 1, g.total), total: g.total, winner: g.winner, reason: g.reason, voice: true,
     };
   },
 };
